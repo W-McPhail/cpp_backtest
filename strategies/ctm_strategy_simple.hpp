@@ -1,40 +1,46 @@
 #pragma once
 
 #include "strategy.hpp"
+
 #include <memory>
 
 namespace backtest {
 
-/// CTM 2.0 (Conquer The Markets): SMA distance strategy.
-/// Long: distance_long = min(price - SMA_fast, price - SMA_med, price - SMA_slow). Enter when > 0 (or on cross above 0), exit when crosses below 0.
-/// Short: distance_short = max(price - SMA_fast, price - SMA_med, price - SMA_slow). Enter when < 0 (or on cross below 0), exit when crosses above 0.
-/// Optional Kalman trend filter: when enabled, enter long only when loft_moved && trend==UP (short: loft_moved && trend==DOWN).
-struct CtmParams {
-    bool long_trades = true;
-    bool short_trades = true;
-    int long_fast = 22;
-    int long_medium = 22;
-    int long_slow = 70;
-    int short_fast = 22;
-    int short_medium = 22;
-    int short_slow = 333;
-    bool long_enter_on_cross_only = false;
-    bool short_enter_on_cross_only = false;
-    double position_equity_pct_long = 1.0;
-    double position_equity_pct_short = 1.0;
-
-    // Kalman trend filter (loft trend on Kalman-smoothed price)
-    bool use_kalman_trend_long = false;
-    bool use_kalman_trend_short = false;
-    double kalman_gain_long = 2400.0;
-    double kalman_gain_short = 2400.0;
-    double distance_pct_init_long = 0.7;
-    double distance_pct_min_long = 1.2;
-    double distance_pct_init_short = 0.7;
-    double distance_pct_min_short = 1.2;
+/// Trailing-level trend filter on smoothed prices.
+///
+/// Prices go through a Kalman smoother with a fixed gain (an alpha-beta filter: the gain is a
+/// setting, not estimated from noise covariances). A level then trails the smoothed price,
+/// moving only in the direction of the trend, and the trend flips when price crosses it.
+struct TrendFilterParams {
+    bool enabled = false;
+    double gain = 2400.0;           // out of 10000
+    double distance_pct_init = 0.7; // distance of the level right after a flip
+    double distance_pct_min = 1.2;  // lower bound once the level has moved
     double distance_pct_decrement = 0.001;
 };
 
-std::unique_ptr<IStrategy> createCtmStrategy(const CtmParams& params = CtmParams{});
+/// One direction of the strategy.
+struct CtmLegParams {
+    bool enabled = true;
+    int fast = 22;
+    int medium = 22;
+    int slow = 70;
+    bool enter_on_cross_only = false;
+    TrendFilterParams filter{};
+};
+
+/// CTM 2.0: trade in the direction of price relative to three moving averages.
+///
+/// Long when price is above all three, until it falls below any of them. Short when price is
+/// below all three, until it rises above any. The short side uses a slower average, so it only
+/// trades against a long-term downtrend. With the filter on, entries also need the trend to
+/// agree and the trailing level to have advanced on that bar.
+struct CtmParams {
+    CtmLegParams long_leg;
+    CtmLegParams short_leg{.slow = 333};
+    double position_fraction = 1.0; // of equity
+};
+
+std::unique_ptr<IStrategy> createCtmStrategy(const CtmParams& params = {});
 
 } // namespace backtest

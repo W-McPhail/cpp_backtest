@@ -1,21 +1,28 @@
 #pragma once
 
 #include "strategy.hpp"
+
+#include <chrono>
 #include <memory>
-#include <string>
 
 namespace backtest {
 
-/// ORB (Opening Range Breakout): 9:30 bar = opening range (high/low); 9:45 bar = trigger.
-/// Position size = position_equity_pct of equity per day (default 15%). Closes at end of day (exit_at_eod).
-/// Only bars with time == session_start_hour:session_start_minute are treated as the 9:30 bar.
+/// Clock that session times are written in. Bars themselves are always stored in UTC.
+enum class SessionClock { UsEastern, Utc };
+
+/// Opening range breakout.
+///
+/// The bar starting at `session_open` sets the range. If the next bar closes above its high the
+/// strategy goes long with a stop at its low, and the reverse for shorts. At most one trade a
+/// day, flat by `session_close`. Needs a bar that starts exactly at the session open, so 15m
+/// bars work for a 09:30 open but 1h bars do not.
 struct OrbParams {
-    double position_equity_pct = 0.15;  // 15% of equity per day
-    bool exit_at_eod = true;            // close position at end of day
-    int session_start_hour = 9;    // 9:30 ET = 9
-    int session_start_minute = 30; // 9:30 ET = 30 (use 14,30 if timestamps are UTC)
+    double position_fraction = 0.15; // of equity
+    std::chrono::minutes session_open{9 * 60 + 30};
+    std::chrono::minutes session_close{16 * 60};
+    SessionClock clock = SessionClock::UsEastern;
 };
 
-std::unique_ptr<IStrategy> createOrbStrategy(const OrbParams& params = OrbParams{});
+std::unique_ptr<IStrategy> createOrbStrategy(const OrbParams& params = {});
 
 } // namespace backtest

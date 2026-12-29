@@ -1,107 +1,93 @@
 #include "simulator.hpp"
-#include <cmath>
+
 #include <algorithm>
+#include <cmath>
 
 namespace backtest {
 
 namespace {
-    constexpr double POSITION_ZERO_EPS = 1e-9;
-}
 
-Simulator::Simulator(double initial_cash, double commission_per_trade, double slippage_fraction)
-    : initial_cash_(initial_cash)
-    , commission_(commission_per_trade)
-    , slippage_(slippage_fraction >= 0 ? slippage_fraction : 0)
-    , cash_(initial_cash)
-    , position_(0)
-    , avg_entry_(0)
-    , equity_(initial_cash)
-    , last_close_(0)
-{
-}
+/// Quantities below this are rounding residue, not a position.
+constexpr double kFlatEpsilon = 1e-9;
+
+} // namespace
+
+Simulator::Simulator(const SimulatorConfig& config)
+    : config_(config)
+    , cash_(config.initial_cash)
+    , equity_(config.initial_cash) {}
 
 void Simulator::placeOrder(Side side, double quantity) {
-    if (quantity <= 0) return;
-    pending_order_.side = side;
-    pending_order_.quantity = quantity;
-    pending_order_.type = OrderType::Market;
-    has_pending_ = true;
+    if (!(quantity > kFlatEpsilon)) return; // written this way round to catch NaN too
+    pending_order_ = Order{side, quantity};
 }
 
 void Simulator::processOrders(const Bar& bar) {
-    if (!has_pending_) return;
+    if (!pending_order_) return;
+    const Order order = *pending_order_;
+    pending_order_.reset();
 
-    double fill_price = bar.open;  // fill at bar open (no look-ahead)
-    if (slippage_ > 0) {
-        if (pending_order_.side == Side::Long)
-            fill_price *= (1.0 + slippage_);
-        else
-            fill_price *= (1.0 - slippage_);
+    const double direction = order.side == Side::Long ? 1.0 : -1.0;
+    // abs() because calendar spreads can trade below zero, where slippage must still hurt.
+    const double price = bar.open + direction * config_.slippage * std::abs(bar.open);
+
+    cash_ -= direction * order.quantity * price * config_.multiplier + config_.commission;
+
+    // An order against the position closes it first. Anything left over opens the other way,
+    // and the commission is split between the two parts by quantity.
+    const bool against_position = position_ * direction < 0;
+    const double closing = against_position ? std::min(order.quantity, std::abs(position_)) : 0.0;
+    const double opening = order.quantity - closing;
+    const double fee_per_unit = config_.commission / order.quantity;
+
+    if (closing > 0) reducePosition(closing, price, fee_per_unit * closing, bar.timestamp);
+    if (opening > kFlatEpsilon) {
+        increasePosition(direction * opening, price, fee_per_unit * opening, bar.timestamp);
     }
-    double qty = pending_order_.quantity;
-    Side side = pending_order_.side;
+}
 
-    // Close or reduce opposite position first
-    if ((side == Side::Long && position_ < 0) || (side == Side::Short && position_ > 0)) {
-        double close_qty = std::min(qty, std::abs(position_));
-        double pnl = (side == Side::Long)
-            ? (avg_entry_ - fill_price) * close_qty   // was short, buy to cover
-            : (fill_price - avg_entry_) * close_qty;  // was long, sell to close
-        cash_ += pnl - commission_;
-        equity_ = cash_ + position_ * fill_price;  // will update position_ below
+void Simulator::increasePosition(double signed_quantity, double price, double fee, Timestamp time) {
+    if (position_ == 0) entry_time_ = time;
+    const double new_position = position_ + signed_quantity;
+    avg_entry_ = (avg_entry_ * position_ + price * signed_quantity) / new_position;
+    position_ = new_position;
+    entry_fees_ += fee;
+}
 
-        Trade t;
-        t.entry_time = last_bar_time_;
-        t.exit_time = bar.timestamp;
-        t.side = position_ > 0 ? Side::Long : Side::Short;
-        t.quantity = close_qty;
-        t.entry_price = avg_entry_;
-        t.exit_price = fill_price;
-        t.pnl = pnl - commission_;
-        t.pnl_pct = (t.entry_price != 0) ? (t.pnl / (t.entry_price * close_qty)) * 100.0 : 0;
-        trades_.push_back(t);
+void Simulator::reducePosition(double quantity, double price, double fee, Timestamp time) {
+    const double direction = position_ > 0 ? 1.0 : -1.0;
+    const double entry_fee = entry_fees_ * quantity / std::abs(position_);
+    const double entry_notional = std::abs(avg_entry_ * quantity * config_.multiplier);
 
-        if (position_ > 0) {
-            position_ -= close_qty;
-            if (std::abs(position_) < POSITION_ZERO_EPS) position_ = 0;
-        } else {
-            position_ += close_qty;
-            if (std::abs(position_) < POSITION_ZERO_EPS) position_ = 0;
-        }
-        qty -= close_qty;
-        if (qty <= 0) {
-            has_pending_ = false;
-            last_bar_time_ = bar.timestamp;
-            return;
-        }
-        if (std::abs(position_) < POSITION_ZERO_EPS) avg_entry_ = 0;
+    Trade trade;
+    trade.entry_time = entry_time_;
+    trade.exit_time = time;
+    trade.side = position_ > 0 ? Side::Long : Side::Short;
+    trade.quantity = quantity;
+    trade.entry_price = avg_entry_;
+    trade.exit_price = price;
+    trade.pnl = direction * quantity * (price - avg_entry_) * config_.multiplier - entry_fee - fee;
+    trade.pnl_pct = entry_notional > 0 ? 100.0 * trade.pnl / entry_notional : 0.0;
+    trades_.push_back(trade);
+
+    position_ -= direction * quantity;
+    entry_fees_ -= entry_fee;
+    if (std::abs(position_) < kFlatEpsilon) {
+        position_ = 0;
+        avg_entry_ = 0;
+        entry_fees_ = 0;
     }
-
-    // Open or add to position
-    if (qty > 0) {
-        double cost = fill_price * qty;
-        if (side == Side::Short) cost = -cost;
-        cash_ -= cost - commission_;
-
-        if (position_ == 0) {
-            avg_entry_ = fill_price;
-            position_ = (side == Side::Long) ? qty : -qty;
-        } else {
-            double total_qty = std::abs(position_) + qty;
-            avg_entry_ = (avg_entry_ * std::abs(position_) + fill_price * qty) / total_qty;
-            position_ += (side == Side::Long) ? qty : -qty;
-        }
-    }
-
-    has_pending_ = false;
-    last_bar_time_ = bar.timestamp;
 }
 
 void Simulator::updateEquity(const Bar& bar) {
     last_close_ = bar.close;
-    equity_ = cash_ + position_ * bar.close;
+    equity_ = cash_ + position_ * bar.close * config_.multiplier;
     equity_curve_.push_back(equity_);
-    last_bar_time_ = bar.timestamp;
+}
+
+double Simulator::unrealizedPnl() const {
+    if (position_ == 0) return 0;
+    return position_ * (last_close_ - avg_entry_) * config_.multiplier - entry_fees_;
 }
 
 } // namespace backtest

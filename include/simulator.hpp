@@ -2,67 +2,80 @@
 
 #include "bar.hpp"
 #include "order.hpp"
+
+#include <optional>
 #include <vector>
-#include <string>
-#include <cstddef>
 
 namespace backtest {
 
-/// Single filled trade for reporting.
+/// A closed (or partly closed) position.
 struct Trade {
-    std::string entry_time;
-    std::string exit_time;
+    Timestamp entry_time{};
+    Timestamp exit_time{};
     Side side{Side::Long};
     double quantity{0};
-    double entry_price{0};
+    double entry_price{0}; // average, if the position was built in several fills
     double exit_price{0};
-    double pnl{0};
-    double pnl_pct{0};
+    double pnl{0};     // net of the commission paid to enter and to exit
+    double pnl_pct{0}; // pnl as a percentage of the notional at entry
 };
 
-/// Simulates order execution and tracks positions, cash, and equity.
-/// Orders placed during bar N are filled at bar N+1 open (avoids look-ahead).
-/// At most one order can be pending at a time: placing a new order overwrites any previous pending order for the next bar.
-/// Slippage: fraction of fill price (e.g. 0.001 = 0.1%). Longs fill at open*(1+slippage), shorts at open*(1-slippage).
+struct SimulatorConfig {
+    double initial_cash{100'000.0};
+    double commission{0.0}; // flat fee per order, so a round trip pays it twice
+    double slippage{0.0};   // fraction of the price, always against the trader (0.0001 = 1 bp)
+    double multiplier{1.0}; // money per point per unit: 1 for shares, 20 for NQ futures
+};
+
+/// Fills orders and keeps the books.
+///
+/// Cash moves by the full notional on every fill, so after each bar the account can be
+/// checked against the trade log:
+///
+///     equity == initial_cash + sum of trade P&L + unrealized P&L
+///
+/// The tests assert this under random order flow.
 class Simulator {
 public:
-    Simulator(double initial_cash = 100000.0, double commission_per_trade = 0.0, double slippage_fraction = 0.0);
+    explicit Simulator(const SimulatorConfig& config = {});
 
-    /// Process pending order: fill at current bar's open (with slippage applied).
-    void processOrders(const Bar& bar);
-
-    /// Add order to be filled on next bar. Overwrites any existing pending order.
+    /// Queue a market order for the next bar. Replaces any order still pending.
     void placeOrder(Side side, double quantity);
 
-    /// Update equity snapshot using current bar's close for position value.
+    /// Fill the pending order, if there is one, at this bar's open.
+    void processOrders(const Bar& bar);
+
+    /// Mark the position at this bar's close and add a point to the equity curve.
     void updateEquity(const Bar& bar);
 
     double position() const { return position_; }
     double cash() const { return cash_; }
     double equity() const { return equity_; }
-    double lastClose() const { return last_close_; }
-    double avgEntryPrice() const { return avg_entry_; }
+
+    /// Open P&L at the last mark, net of the commission paid to enter.
+    double unrealizedPnl() const;
+
     const std::vector<Trade>& trades() const { return trades_; }
     const std::vector<double>& equityCurve() const { return equity_curve_; }
 
-    void setLastClose(double c) { last_close_ = c; }
-
 private:
-    double initial_cash_;
-    double commission_;
-    double slippage_;  // fraction, e.g. 0.001 = 0.1%
-    double cash_;
-    double position_;       // signed: + long, - short
-    double avg_entry_;      // average entry price for P&L
-    double equity_;
-    double last_close_;
+    void increasePosition(double signed_quantity, double price, double fee, Timestamp time);
+    void reducePosition(double quantity, double price, double fee, Timestamp time);
 
-    Order pending_order_;   // single pending (can extend to queue)
-    bool has_pending_{false};
+    SimulatorConfig config_;
+    std::optional<Order> pending_order_;
+
+    double cash_;
+    double equity_;
+    double last_close_{0};
+
+    double position_{0};   // signed: + long, - short
+    double avg_entry_{0};  // average fill price of the open position
+    double entry_fees_{0}; // commission paid on the open position, not yet booked to a trade
+    Timestamp entry_time_{};
 
     std::vector<Trade> trades_;
     std::vector<double> equity_curve_;
-    std::string last_bar_time_;
 };
 
 } // namespace backtest

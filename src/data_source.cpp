@@ -1,12 +1,13 @@
 #include "data_source.hpp"
-#include <fstream>
-#include <sstream>
+
 #include <algorithm>
 #include <cctype>
-#include <cstdio>
-#include <filesystem>
-#include <set>
-#include <map>
+#include <charconv>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <initializer_list>
+#include <stdexcept>
 
 namespace fs = std::filesystem;
 
@@ -14,255 +15,228 @@ namespace backtest {
 
 namespace {
 
-std::string trim(const std::string& s) {
-    auto start = s.find_first_not_of(" \t\r\n");
-    if (start == std::string::npos) return "";
-    auto end = s.find_last_not_of(" \t\r\n");
-    return s.substr(start, end - start + 1);
+/// Where each field sits in a row.
+struct Columns {
+    std::size_t time{0};
+    std::size_t open{0};
+    std::size_t high{0};
+    std::size_t low{0};
+    std::size_t close{0};
+    std::optional<std::size_t> volume;
+    std::optional<std::size_t> symbol;
+    bool databento{false}; // prices without a decimal point are in units of 1e-9
+};
+
+/// Databento's documented ohlcv layout:
+/// ts_event,rtype,publisher_id,instrument_id,open,high,low,close,volume,symbol
+constexpr Columns kDatabentoColumns{0, 4, 5, 6, 7, 8, 9, true};
+constexpr double kDatabentoPriceScale = 1e-9;
+
+char toLower(char c) {
+    return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 }
 
-std::vector<std::string> split(const std::string& line, char delim) {
-    std::vector<std::string> parts;
-    std::istringstream iss(line);
-    std::string part;
-    while (std::getline(iss, part, delim)) {
-        parts.push_back(trim(part));
+bool equalsIgnoreCase(std::string_view a, std::string_view b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                      [](char x, char y) { return toLower(x) == toLower(y); });
+}
+
+/// Split a row into fields, dropping surrounding whitespace and quotes.
+/// The views point into `line`. `fields` is reused between rows to avoid allocating.
+void splitRow(std::string_view line, std::vector<std::string_view>& fields) {
+    constexpr std::string_view kPadding = " \t\r\"";
+    fields.clear();
+    while (true) {
+        const std::size_t comma = line.find(',');
+        std::string_view field = line.substr(0, comma);
+        field.remove_prefix(std::min(field.find_first_not_of(kPadding), field.size()));
+        field = field.substr(0, field.find_last_not_of(kPadding) + 1);
+        fields.push_back(field);
+        if (comma == std::string_view::npos) return;
+        line.remove_prefix(comma + 1);
     }
-    return parts;
 }
 
-void toLower(std::string& s) {
-    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+/// `text` must point into a null-terminated buffer, which every row here does.
+std::optional<double> parseNumber(std::string_view text) {
+    // strtod rather than from_chars: Apple's standard library still lacks the double overload.
+    if (text.empty()) return std::nullopt;
+    char* end = nullptr;
+    const double value = std::strtod(text.data(), &end);
+    if (end != text.data() + text.size() || !std::isfinite(value)) return std::nullopt;
+    return value;
 }
 
-int findColumn(const std::vector<std::string>& headers, const std::vector<std::string>& names) {
-    for (const auto& name : names) {
-        for (std::size_t i = 0; i < headers.size(); ++i) {
-            std::string h = headers[i];
-            toLower(h);
-            if (h == name) return static_cast<int>(i);
+std::optional<std::size_t> findColumn(const std::vector<std::string_view>& header,
+                                      std::initializer_list<std::string_view> names) {
+    for (const std::string_view name : names) {
+        for (std::size_t i = 0; i < header.size(); ++i) {
+            if (equalsIgnoreCase(header[i], name)) return i;
         }
     }
-    return -1;
+    return std::nullopt;
 }
 
-// Parse timestamp to (year, month, day, hour, minute). Returns false if unparseable.
-// Supports: "2025-08-04T00_00_00.000000000Z", "2025-08-04T00:00:00", "2024-01-02", "2024-01-02 12:30:00"
-bool parseTimestamp(const std::string& ts, int& year, int& month, int& day, int& hour, int& minute) {
-    year = month = day = hour = minute = 0;
-    std::string s = ts;
-    for (auto& c : s) if (c == '_') c = ':';
-    std::string datePart, timePart;
-    auto tPos = s.find('T');
-    auto spPos = s.find(' ');
-    if (tPos != std::string::npos) {
-        datePart = s.substr(0, tPos);
-        timePart = s.substr(tPos + 1);
-    } else if (spPos != std::string::npos) {
-        datePart = s.substr(0, spPos);
-        timePart = s.substr(spPos + 1);
-    } else {
-        datePart = s;
-    }
-    // Date YYYY-MM-DD
-    if (datePart.size() < 10) return false;
-    try {
-        year = std::stoi(datePart.substr(0, 4));
-        month = std::stoi(datePart.substr(5, 2));
-        day = std::stoi(datePart.substr(8, 2));
-    } catch (...) { return false; }
-    if (!timePart.empty()) {
-        auto colon1 = timePart.find(':');
-        if (colon1 != std::string::npos) {
-            try {
-                hour = std::stoi(timePart.substr(0, colon1));
-                auto colon2 = timePart.find(':', colon1 + 1);
-                if (colon2 != std::string::npos)
-                    minute = std::stoi(timePart.substr(colon1 + 1, colon2 - (colon1 + 1)));
-            } catch (...) { /* keep 0,0 */ }
+Columns readHeader(const std::vector<std::string_view>& header, const fs::path& file) {
+    const auto require = [&](std::initializer_list<std::string_view> names) {
+        const auto index = findColumn(header, names);
+        if (!index) {
+            throw std::runtime_error(file.string() + ": no \"" + std::string(*names.begin()) +
+                                     "\" column in the header");
         }
+        return *index;
+    };
+    Columns columns;
+    columns.time = require({"timestamp", "date", "datetime", "time", "ts_event"});
+    columns.open = require({"open", "o"});
+    columns.high = require({"high", "h"});
+    columns.low = require({"low", "l"});
+    columns.close = require({"close", "c"});
+    columns.volume = findColumn(header, {"volume", "vol", "v"});
+    columns.symbol = findColumn(header, {"symbol", "ticker"});
+    columns.databento = findColumn(header, {"ts_event"}).has_value();
+    return columns;
+}
+
+/// Returns nullopt if a field is missing, is not a number, or high is below low.
+std::optional<Bar> parseRow(const std::vector<std::string_view>& fields, const Columns& columns) {
+    const auto field = [&](std::size_t index) {
+        return index < fields.size() ? fields[index] : std::string_view{};
+    };
+    const auto price = [&](std::size_t index) {
+        auto value = parseNumber(field(index));
+        const bool fixed_point =
+            columns.databento && field(index).find('.') == std::string_view::npos;
+        if (value && fixed_point) *value *= kDatabentoPriceScale;
+        return value;
+    };
+
+    const auto time = parseTimestamp(field(columns.time));
+    const auto open = price(columns.open);
+    const auto high = price(columns.high);
+    const auto low = price(columns.low);
+    const auto close = price(columns.close);
+    if (!time || !open || !high || !low || !close || *high < *low) return std::nullopt;
+
+    double volume = 0; // often left blank, for example in FX data
+    if (columns.volume && !field(*columns.volume).empty()) {
+        const auto parsed = parseNumber(field(*columns.volume));
+        if (!parsed) return std::nullopt;
+        volume = *parsed;
     }
+    return Bar{*time, *open, *high, *low, *close, volume};
+}
+
+/// Add a row's bar to `result`, unless it belongs to a symbol that was filtered out.
+/// Returns false if the row could not be parsed.
+bool addRow(const std::vector<std::string_view>& fields, const Columns& columns,
+            std::string_view wanted_symbol, BarsBySymbol& result) {
+    std::string_view symbol;
+    if (columns.symbol) {
+        if (*columns.symbol >= fields.size()) return false;
+        symbol = fields[*columns.symbol];
+        if (!wanted_symbol.empty() && !equalsIgnoreCase(symbol, wanted_symbol)) return true;
+    }
+    const auto bar = parseRow(fields, columns);
+    if (!bar) return false;
+    result[std::string(symbol)].push_back(*bar);
     return true;
 }
 
-// Period key for grouping: "YYYY-MM-DDTHH:MM" (15m: MM in {00,15,30,45}; 1h: MM=00)
-std::string periodKey(int year, int month, int day, int hour, int minute, int intervalMinutes) {
-    int m = (minute / intervalMinutes) * intervalMinutes;
-    int h = hour;
-    if (intervalMinutes >= 60) {
-        m = 0;
-        // 1h: already correct
+void sortByTime(BarsBySymbol& result, const fs::path& source) {
+    for (auto& [symbol, bars] : result) {
+        std::sort(bars.begin(), bars.end(),
+                  [](const Bar& a, const Bar& b) { return a.timestamp < b.timestamp; });
+        const auto duplicate = std::adjacent_find(
+            bars.begin(), bars.end(),
+            [](const Bar& a, const Bar& b) { return a.timestamp == b.timestamp; });
+        if (duplicate != bars.end()) {
+            throw std::runtime_error(source.string() + ": more than one bar" +
+                                     (symbol.empty() ? "" : " for " + symbol) + " at " +
+                                     formatTimestamp(duplicate->timestamp));
+        }
     }
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d", year, month, day, h, m);
-    return std::string(buf);
 }
 
 } // namespace
 
-DataSource::DataSource(const std::string& filepath) : filepath_(filepath) {}
-
-bool DataSource::load() {
-    bars_.clear();
-    std::ifstream f(filepath_);
-    if (!f.is_open()) return false;
+BarsBySymbol loadCsv(const fs::path& file, std::string_view symbol) {
+    std::ifstream in(file);
+    if (!in) throw std::runtime_error("cannot open " + file.string());
 
     std::string line;
-    if (!std::getline(f, line)) return false;
-    std::vector<std::string> headers = split(line, ',');
-    for (auto& h : headers) toLower(h);
+    std::getline(in, line);
+    if (line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3); // UTF-8 byte order mark
 
-    int iDate = findColumn(headers, {"timestamp", "date", "datetime", "time"});
-    int iOpen = findColumn(headers, {"open", "o"});
-    int iHigh = findColumn(headers, {"high", "h"});
-    int iLow = findColumn(headers, {"low", "l"});
-    int iClose = findColumn(headers, {"close", "c"});
-
-    if (iDate < 0 || iOpen < 0 || iHigh < 0 || iLow < 0 || iClose < 0)
-        return false;
-
-    while (std::getline(f, line)) {
-        auto bar = parseLine(line, headers);
-        if (!bar) continue;
-        bars_.push_back(*bar);
+    std::vector<std::string_view> fields;
+    splitRow(line, fields);
+    const Columns columns = readHeader(fields, file);
+    if (!symbol.empty() && !columns.symbol) {
+        throw std::runtime_error(file.string() + ": cannot select a symbol, the file has no " +
+                                 "symbol column");
     }
 
-    return true;
-}
-
-std::optional<Bar> DataSource::parseDatabentoFilename(const std::string& filename) {
-    // Filename format: ts, ignore, ignore, ignore, open, high, low, close, volume, symbol
-    auto parts = split(filename, ',');
-    if (parts.size() < 10) return std::nullopt;
-    Bar b;
-    b.timestamp = parts[0];
-    try {
-        b.open = std::stod(parts[4]);
-        b.high = std::stod(parts[5]);
-        b.low = std::stod(parts[6]);
-        b.close = std::stod(parts[7]);
-        b.volume = std::stod(parts[8]);
-    } catch (...) {
-        return std::nullopt;
-    }
-    return b;
-}
-
-bool DataSource::loadFromDatabentoDir(const std::string& dir, const std::string& symbol_filter) {
-    bars_.clear();
-    std::error_code ec;
-    if (!fs::is_directory(dir, ec) || ec) return false;
-
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        if (ec || !entry.is_regular_file()) continue;
-        std::string filename = entry.path().filename().string();
-        if (filename.empty()) continue;
-
-        // Filter by symbol (last field). Case-insensitive match.
-        if (!symbol_filter.empty()) {
-            auto parts = split(filename, ',');
-            if (parts.size() < 10) continue;
-            std::string sym = parts[9];
-            std::string want = symbol_filter;
-            toLower(sym);
-            toLower(want);
-            if (sym != want) continue;
-        }
-
-        auto bar = parseDatabentoFilename(filename);
-        if (!bar) continue;
-        bars_.push_back(*bar);
-    }
-
-    std::sort(bars_.begin(), bars_.end(), [](const Bar& a, const Bar& b) {
-        return a.timestamp < b.timestamp;
-    });
-    return true;
-}
-
-void DataSource::aggregateBars(const std::string& resolution) {
-    std::string r = resolution;
-    toLower(r);
-    if (r == "1m" || r.empty()) return;
-    int intervalMinutes = 0;
-    if (r == "15m") intervalMinutes = 15;
-    else if (r == "1h" || r == "1hr") intervalMinutes = 60;
-    else return;
-
-    std::map<std::string, Bar> keyToBar;
-    for (const Bar& b : bars_) {
-        int y, mo, d, h, mi;
-        if (!parseTimestamp(b.timestamp, y, mo, d, h, mi)) continue;
-        std::string key = periodKey(y, mo, d, h, mi, intervalMinutes);
-        auto it = keyToBar.find(key);
-        if (it == keyToBar.end()) {
-            Bar agg;
-            agg.timestamp = key;
-            agg.open = b.open;
-            agg.high = b.high;
-            agg.low = b.low;
-            agg.close = b.close;
-            agg.volume = b.volume;
-            keyToBar[key] = agg;
-        } else {
-            Bar& agg = it->second;
-            if (b.high > agg.high) agg.high = b.high;
-            if (b.low < agg.low) agg.low = b.low;
-            agg.close = b.close;
-            agg.volume += b.volume;
+    BarsBySymbol result;
+    for (std::size_t line_number = 2; std::getline(in, line); ++line_number) {
+        if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+        splitRow(line, fields);
+        if (!addRow(fields, columns, symbol, result)) {
+            throw std::runtime_error(file.string() + ":" + std::to_string(line_number) +
+                                     ": not a valid OHLC row: " + line);
         }
     }
-    bars_.clear();
-    for (const auto& p : keyToBar)
-        bars_.push_back(p.second);
-    std::sort(bars_.begin(), bars_.end(), [](const Bar& a, const Bar& b) {
-        return a.timestamp < b.timestamp;
-    });
+    sortByTime(result, file);
+    return result;
 }
 
-std::vector<std::string> DataSource::listSymbolsInDatabentoDir(const std::string& dir) {
-    std::set<std::string> symbols;
-    std::error_code ec;
-    if (!fs::is_directory(dir, ec) || ec) return {};
+BarsBySymbol loadDatabentoDir(const fs::path& dir, std::string_view symbol) {
+    if (!fs::is_directory(dir)) throw std::runtime_error("not a directory: " + dir.string());
 
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        if (ec || !entry.is_regular_file()) continue;
-        std::string filename = entry.path().filename().string();
-        if (filename.empty()) continue;
-        auto parts = split(filename, ',');
-        if (parts.size() < 10) continue;
-        std::string sym = parts[9];
-        toLower(sym);
-        symbols.insert(sym);
+    BarsBySymbol result;
+    std::vector<std::string_view> fields;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        const std::string name = entry.path().filename().string();
+        splitRow(name, fields);
+        addRow(fields, kDatabentoColumns, symbol, result);
     }
-    return std::vector<std::string>(symbols.begin(), symbols.end());
+    sortByTime(result, dir);
+    return result;
 }
 
-std::optional<Bar> DataSource::parseLine(const std::string& line,
-                                          const std::vector<std::string>& headers) {
-    auto parts = split(line, ',');
-    if (parts.size() < 5) return std::nullopt;
-
-    int iDate = findColumn(headers, {"timestamp", "date", "datetime", "time"});
-    int iOpen = findColumn(headers, {"open", "o"});
-    int iHigh = findColumn(headers, {"high", "h"});
-    int iLow = findColumn(headers, {"low", "l"});
-    int iClose = findColumn(headers, {"close", "c"});
-    int iVol = findColumn(headers, {"volume", "vol", "v"});
-
-    Bar b;
-    b.timestamp = parts[static_cast<std::size_t>(iDate)];
-    try {
-        b.open = std::stod(parts[static_cast<std::size_t>(iOpen)]);
-        b.high = std::stod(parts[static_cast<std::size_t>(iHigh)]);
-        b.low = std::stod(parts[static_cast<std::size_t>(iLow)]);
-        b.close = std::stod(parts[static_cast<std::size_t>(iClose)]);
-        if (iVol >= 0 && static_cast<std::size_t>(iVol) < parts.size())
-            b.volume = std::stod(parts[static_cast<std::size_t>(iVol)]);
-    } catch (...) {
-        return std::nullopt;
+std::vector<Bar> aggregateBars(std::span<const Bar> bars, std::chrono::minutes interval) {
+    std::vector<Bar> result;
+    for (const Bar& bar : bars) {
+        const auto midnight = std::chrono::floor<std::chrono::days>(bar.timestamp);
+        const Timestamp start = midnight + (bar.timestamp - midnight) / interval * interval;
+        if (result.empty() || result.back().timestamp != start) {
+            result.push_back(bar);
+            result.back().timestamp = start;
+            continue;
+        }
+        Bar& current = result.back();
+        current.high = std::max(current.high, bar.high);
+        current.low = std::min(current.low, bar.low);
+        current.close = bar.close;
+        current.volume += bar.volume;
     }
-    return b;
+    return result;
+}
+
+std::optional<std::chrono::minutes> parseInterval(std::string_view text) {
+    int count = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), count);
+    const std::string_view unit = text.substr(static_cast<std::size_t>(end - text.data()));
+    if (error != std::errc{} || count < 1 || count > 1440 || unit.size() != 1) return std::nullopt;
+
+    int minutes = 0;
+    switch (toLower(unit.front())) {
+    case 'm': minutes = count; break;
+    case 'h': minutes = count * 60; break;
+    case 'd': minutes = count * 1440; break;
+    default: return std::nullopt;
+    }
+    if (1440 % minutes != 0) return std::nullopt;
+    return std::chrono::minutes{minutes};
 }
 
 } // namespace backtest

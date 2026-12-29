@@ -1,48 +1,41 @@
 #pragma once
 
 #include "bar.hpp"
-#include <vector>
-#include <string>
+
+#include <chrono>
+#include <filesystem>
+#include <map>
 #include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace backtest {
 
-/// Loads OHLC bars from a CSV file or from Databento glbx folder (filename = data).
-/// CSV: expected columns timestamp/date, open, high, low, close [, volume].
-/// Databento: each file is 0 bytes; filename is comma-separated: ts, ignore, ignore, ignore, o, h, l, c, v, symbol.
-class DataSource {
-public:
-    explicit DataSource(const std::string& filepath);
+/// Bars by symbol, each sorted by time with no duplicates.
+/// A file without a symbol column loads under the empty key "".
+using BarsBySymbol = std::map<std::string, std::vector<Bar>>;
 
-    /// Load bars from CSV file. Returns false on parse error.
-    bool load();
+/// Load a CSV file with a header row. Columns may be in any order and extra ones are ignored:
+///   timestamp (or date, datetime, time, ts_event), open, high, low, close, [volume], [symbol]
+///
+/// Databento's ohlcv CSV layout is accepted as is, including its raw form where prices are
+/// integers in units of 1e-9 and times are epoch nanoseconds.
+///
+/// If `symbol` is given, only its rows are kept (case-insensitive).
+/// Throws std::runtime_error naming the file and line when something cannot be read.
+BarsBySymbol loadCsv(const std::filesystem::path& file, std::string_view symbol = {});
 
-    /// Load bars from Databento glbx... folder. Each filename = one bar (ts, 3 ignored, o, h, l, c, v, symbol).
-    /// Skips empty/invalid filenames. Optional symbol_filter (e.g. "NQU5") to load only that symbol.
-    /// Bars are sorted by timestamp.
-    bool loadFromDatabentoDir(const std::string& dir, const std::string& symbol_filter = "");
+/// Load a folder where each file *name* is one row in Databento's ohlcv column order and the
+/// files are empty. Names that are not rows are ignored.
+BarsBySymbol loadDatabentoDir(const std::filesystem::path& dir, std::string_view symbol = {});
 
-    /// Discover unique symbols in a Databento dir (parses filenames, symbol at index 9). Returns sorted list; empty if dir missing or no valid filenames.
-    static std::vector<std::string> listSymbolsInDatabentoDir(const std::string& dir);
+/// Combine bars into longer ones aligned to the UTC clock, e.g. 15m bars start at :00, :15,
+/// :30 and :45. `bars` must be sorted by time. Intervals with no data produce no bar.
+std::vector<Bar> aggregateBars(std::span<const Bar> bars, std::chrono::minutes interval);
 
-    const std::vector<Bar>& bars() const { return bars_; }
-    std::size_t size() const { return bars_.size(); }
-    bool empty() const { return bars_.empty(); }
-
-    /// Get bar at index (0-based). No bounds check in release.
-    const Bar& at(std::size_t i) const { return bars_.at(i); }
-
-    /// Aggregate 1m bars into 15m or 1h bars. Resolution: "15m", "1h" (or "1hr"); "1m" = no-op.
-    /// OHLCV: open=first, high=max, low=min, close=last, volume=sum. Bars must be sorted by timestamp.
-    void aggregateBars(const std::string& resolution);
-
-private:
-    std::string filepath_;
-    std::vector<Bar> bars_;
-
-    std::optional<Bar> parseLine(const std::string& line,
-                                 const std::vector<std::string>& headers);
-    std::optional<Bar> parseDatabentoFilename(const std::string& filename);
-};
+/// Parse "15m", "4h" or "1d". Returns nullopt unless the interval divides a day evenly.
+std::optional<std::chrono::minutes> parseInterval(std::string_view text);
 
 } // namespace backtest

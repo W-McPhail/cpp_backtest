@@ -1,26 +1,30 @@
 #pragma once
 
 #include "bar.hpp"
-#include "order.hpp"
+
+#include <cstddef>
 
 namespace backtest {
 
-class IContext;  // forward declaration
+class IContext;
 
-/// Interface your trading algorithm must implement.
-/// The engine calls onBar() for each bar in chronological order (no look-ahead).
+/// Interface a trading algorithm implements.
+/// Strategies keep state between bars, so use a new instance for each run.
 class IStrategy {
 public:
     virtual ~IStrategy() = default;
 
-    /// Called once per bar. Use ctx to place orders and read state.
-    /// You only see the current bar and past data.
+    /// Called once per bar in time order, after the bar has closed.
+    /// Orders placed here fill at the next bar's open.
     virtual void onBar(const Bar& bar, IContext& ctx) = 0;
 
-    /// Optional: called when backtest starts (e.g. to init indicators).
+    /// Bars the strategy needs before it can trade.
+    virtual std::size_t warmupBars() const { return 0; }
+
+    /// Optional: called before the first bar, when ctx.bars() is still empty.
     virtual void onStart(IContext& /*ctx*/) {}
 
-    /// Optional: called when backtest ends.
+    /// Optional: called after the last bar. Orders placed here never fill.
     virtual void onEnd(IContext& /*ctx*/) {}
 };
 

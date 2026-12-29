@@ -1,39 +1,53 @@
 name: CI
 
-on:
-  push:
-    branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
+on: [push, pull_request]
+
+permissions:
+  contents: read
 
 jobs:
-  build-and-test:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            build_dir: build
-          - os: windows-latest
-            build_dir: build
-
-    runs-on: ${{ matrix.os }}
+          - name: Linux, GCC
+            os: ubuntu-24.04
+            cxx: g++
+            options: -DBACKTEST_WERROR=ON
+          - name: Linux, Clang with sanitizers
+            os: ubuntu-24.04
+            cxx: clang++
+            options: -DBACKTEST_WERROR=ON -DBACKTEST_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug
+          - name: macOS, Apple Clang
+            os: macos-latest
+            cxx: clang++
+          - name: Windows, MSVC
+            os: windows-latest
 
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Configure (CMake)
-        run: cmake -B ${{ matrix.build_dir }} -DCMAKE_BUILD_TYPE=Release
-        shell: bash
-
+      - uses: actions/checkout@v7
+      - name: Configure
+        run: cmake -B build ${{ matrix.options }}
+        env:
+          CXX: ${{ matrix.cxx }}
       - name: Build
-        run: cmake --build ${{ matrix.build_dir }} --config Release
-        shell: bash
+        run: cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build --build-config Release --output-on-failure
 
-      - name: Run tests (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        run: ctest --test-dir ${{ matrix.build_dir }} --output-on-failure
-
-      - name: Run tests (Windows)
-        if: matrix.os == 'windows-latest'
-        run: ctest --test-dir ${{ matrix.build_dir }} -C Release --output-on-failure
-        shell: bash
+  windows-gcc:
+    name: Windows, GCC with build.bat
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: .\build.bat
+        shell: cmd
+      - name: Test
+        run: |
+          build\unit_tests.exe || exit /b 1
+          build\backtester.exe --bar 15m
+        shell: cmd
