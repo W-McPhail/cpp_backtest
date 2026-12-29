@@ -1,181 +1,161 @@
 # C++ Backtesting Engine
 
-A backtesting engine for trading algorithms with **OHLC** (Open, High, Low, Close) bar data.
+[![CI](https://github.com/W-McPhail/cpp_backtest/actions/workflows/ci.yml/badge.svg)](https://github.com/W-McPhail/cpp_backtest/actions/workflows/ci.yml)
 
-## Architecture
+Runs trading strategies over historical OHLC bars, simulates their orders with commission and slippage, and reports how they did. Written in C++20 with nothing but the standard library. It comes with four strategies and a chart viewer that runs in the browser.
 
-```
-┌─────────────────┐     ┌──────────────────┐     ┌─────────────────┐
-│  OHLC Data      │────▶│  Backtester      │────▶│  Reports        │
-│  (CSV file)     │     │  - Data feed     │     │  - Metrics      │
-└─────────────────┘     │  - Strategy      │     │  - Trade log    │
-                        │  - Simulator     │     │  - Equity curve │
-                        └────────┬─────────┘     └─────────────────┘
-                                 │
-                        ┌────────▼─────────┐
-                        │  Trading Algo    │
-                        │  (Strategy .cpp  │
-                        │   or config)     │
-                        └──────────────────┘
-```
+![Chart viewer: candles with trade entries and exits, above the account equity curve](docs/viewer.png)
 
-### How backtesting works (no look-ahead)
+*SMA crossover on the sample data. Arrows are entries. Circles are exits, labelled with the trade's P&L.*
 
-1. **Data feed**: Bars are fed in chronological order. The strategy only sees the current bar and all previous bars—never future data.
-2. **On each bar**: The engine calls your strategy’s `onBar(bar, context)`. You can place orders using the context.
-3. **Execution**: Orders are simulated at the **next bar’s open** (or current close, depending on mode), so you don’t get “perfect” fills at the bar that generated the signal—this avoids look-ahead bias.
-4. **Simulator**: Tracks positions, cash, commissions, and equity. No fractional fills in the basic version.
+## Quick start
 
-### Key components
+You need CMake and a C++20 compiler.
 
-| Component   | Role |
-|------------|------|
-| **Bar**    | Single OHLC bar (timestamp, O, H, L, C, optional volume). |
-| **DataSource** | Loads OHLC from CSV and iterates bars in order. |
-| **IStrategy**  | Your algo: implement `onBar()`, use context to place orders. |
-| **Simulator**  | Executes orders, keeps positions and P&amp;L. |
-| **Backtester** | Runs the loop: bar → strategy → orders → simulator → next bar. |
-| **Report**     | Computes metrics (return, Sharpe, max drawdown, win rate) and writes reports. |
-
-### Strategy as a file
-
-- **C++ strategy**: Implement the `IStrategy` interface in a `.cpp` file (e.g. under `strategies/`). The engine is built with your strategy linked in; you choose which strategy runs in `main` or via a CLI flag.
-- **Config-based strategy** (optional): A simple strategy (e.g. MA crossover) can be driven by a JSON/config file so you can change parameters without recompiling.
-
-## Build
-
-Requires a **C++17** compiler and [CMake](https://cmake.org/) (optional).
-
-**With CMake (recommended):**
 ```bash
-mkdir build && cd build
-cmake ..
-cmake --build .
-# Run from build dir so default data path works:
-./backtester
+git clone https://github.com/W-McPhail/cpp_backtest.git
+cd cpp_backtest
+cmake -B build
+cmake --build build --config Release
+./build/backtester --bar 15m --commission 2 --slippage 0.0001
 ```
 
-**With build.bat (Windows, from `build/`):**
-```batch
-build.bat
 ```
-Produces `backtester.exe` and `test_runner.exe`.
+Symbol            sample_ohlc
+Strategy          sma_crossover (fast=9 slow=21 size=1)
+Period            2026-02-02T14:30:00Z to 2026-03-27T19:45:00Z (1040 bars)
 
-## Testing
+Initial equity    100000.00
+Final equity      105627.00
+Total return      5.63%
+Buy and hold      9.89%
+Max drawdown      3.94%
+Sharpe ratio      2.69
 
-A small test suite lives in `tests/test_runner.cpp` (no external test framework). It checks:
-
-- **Simulator**: Long trade PnL, commission handling.
-- **DataSource**: CSV load, 15m bar aggregation.
-
-Run tests after building:
-```bash
-./test_runner    # or test_runner.exe on Windows
+Closed trades     49
+Win rate          51.02%
+Profit factor     1.42
+Avg trade P&L     96.19
+Open position     19 long
+Unrealized P&L    913.90
 ```
+
+The sample prices are [randomly generated](tools/generate_sample_data.py), so this shows what the engine does, not whether the strategy works.
+
+To see the trades on a chart, open `viewer/viewer.html` in a browser and choose `reports/session.json`.
+
+With Visual Studio the program is `build\Release\backtester.exe`. To build on Windows without CMake, run `build.bat`, which uses g++ from MSYS2 or MinGW.
+
+## How it works
+
+```mermaid
+flowchart LR
+    data[Bars from CSV] --> engine[Backtest loop]
+    engine -- bar --> strategy[Strategy]
+    strategy -- order --> simulator[Simulator]
+    simulator -- fills and equity --> engine
+    engine --> metrics[Metrics] --> reports[Reports and viewer]
+```
+
+For every bar, in this order:
+
+1. The order placed on the previous bar fills at this bar's open, with slippage and commission.
+2. The account is valued at this bar's close.
+3. The strategy sees the bar and may place an order for the next one.
+
+A backtest is easy to get subtly wrong, so these are built in:
+
+- **A strategy cannot look ahead.** `ctx.bars()` returns a `std::span` that ends at the current bar, so later prices are out of reach. A test rewrites the second half of the price history and checks that the first half of every strategy's run does not change.
+- **The books have to balance.** Equity must always equal the starting cash plus the P&L of every closed trade and of the open position. A test checks this after each of 10,000 random orders, including partial closes, reversals and costs.
+- **The Sharpe ratio uses daily returns.** Equity is sampled once a day first, so the ratio means the same thing for 1-minute and daily bars.
+- **Bad input is an error.** A malformed row stops the run, and the message gives the file and line. A mistyped option stops it too, as does one the chosen strategy would ignore.
 
 ## Strategies
 
-| Strategy        | Description |
-|----------------|-------------|
-| **sma_crossover** | Moving-average crossover (default fast=9, slow=21). Use `--fast`, `--slow`, `--size` (position size as fraction of equity). |
-| **ctm**        | CTM-style trend (long/short SMAs). Optional Kalman trend filter: `--ctm-kalman`, `--ctm-kalman-long`, `--ctm-kalman-short`. |
-| **orb**        | Opening range breakout: first bar at session = range, next bar = trigger; stop at ORB high/low. 15% equity per day, EOD exit. Session time in UTC: `--orb-session-hour`, `--orb-session-minute`. Position size: `--size 0.2` for 20%. |
-| **one_point_oh** | Lines of best fit on highs/lows. Long when close breaks above a *descending* line (highs); short when close breaks below an *ascending* line (lows). Stop at nearest local low (long) or high (short); exit at 3:1 R:R. Use `--fast` (lookback), `--slow` (stop lookback), `--size` (position fraction). |
+| `--strategy` | Rule |
+|---|---|
+| `sma_crossover` | Long while a fast moving average is above a slow one, short while it is below. |
+| `ctm` | Long while price is above all three of its moving averages, short while it is below all three. Shorts use a slower long-term average. `--ctm-kalman` adds a trend filter on smoothed prices. |
+| `orb` | Opening range breakout. The 09:30 bar sets the range, and a close outside it on the next bar opens a trade. The stop is the other side of the range, and the position is closed before 16:00. Times are in New York and follow daylight saving. |
+| `one_point_oh` | Trendline breakout. Fits a line to recent highs and another to recent lows, and trades a close through either one. The stop is the recent extreme, and the target is three times as far away. |
 
-## Run
+`./build/backtester --help` lists every setting.
 
-**Single-symbol (CSV):**
-```bash
-./backtester --data data/sample_ohlc.csv --strategy sma_crossover
-./backtester --data data/sample_ohlc.csv --strategy orb --bar 15m
-./backtester --data data/sample_ohlc.csv --cash 100000 --commission 10
+### Writing your own
+
+```cpp
+class BuyTheDip final : public IStrategy {
+public:
+    void onBar(const Bar& bar, IContext& ctx) override {
+        if (ctx.bars().size() < 2) return;
+        const double previous_close = ctx.bars()[ctx.barIndex() - 1].close;
+
+        if (ctx.position() == 0 && bar.close < 0.995 * previous_close) {
+            ctx.placeOrder(Side::Long, ctx.unitsFor(0.5)); // half of equity
+        } else if (bar.close > previous_close) {
+            ctx.closePosition();
+        }
+    }
+};
 ```
 
-**Single-symbol (Databento folder):**
-```bash
-./backtester --databento-dir path/to/glbx --symbol NQU5 --strategy ctm --bar 15m --ctm-kalman
-./backtester --databento-dir path/to/glbx --symbol NQU5 --strategy one_point_oh --bar 15m --fast 20 --slow 20 --size 0.15
-```
+Add the file to `CMakeLists.txt`, add the name to the list in `src/options.cpp`, and create the strategy in `createStrategy()` in `src/main.cpp`.
 
-**OnePointOh (always use Databento dir + symbol + bar):**
-```bash
-./backtester --databento-dir "..\Databento\glbx-mdp3-20250804-20260203.ohlcv-1m.csv" --symbol NQU5 --strategy one_point_oh --bar 15m --fast 20 --slow 20 --size 0.15
-```
-From `build/`: same path; from project root use `--databento-dir "Databento/glbx-mdp3-..."` and omit `..\`.
+## Data
 
-**All symbols in a Databento dir:** omit `--symbol` to run one account per symbol and print a combined table.
-
-Reports are written to `reports/` (trades.csv, equity_curve.csv, report.txt, **session.json**). Default dir: `reports`; override with `--reports-dir`.
-
-### CLI options
-
-| Option | Description |
-|--------|-------------|
-| `--data <path>` | CSV file path (default: data/sample_ohlc.csv). |
-| `--strategy <name>` | Strategy: `sma_crossover`, `ctm`, `orb`, `one_point_oh`. |
-| `--databento-dir <dir>` | Load OHLC from Databento-style filenames in this directory. |
-| `--symbol <sym>` | Filter to one symbol when using `--databento-dir`. Empty = run all symbols. |
-| `--bar <res>` | Bar resolution: `1m`, `15m`, `1h` (aggregate from 1m). Shortcuts: `-15m`, `-1h`. |
-| `--cash <n>` | Initial cash. |
-| `--commission <n>` | Commission per trade. |
-| `--slippage <fraction>` | Slippage as fraction of fill price (e.g. 0.001 = 0.1%). Longs fill at open×(1+slippage), shorts at open×(1−slippage). |
-| `--reports-dir <dir>` | Output directory for reports. |
-| `--fast`, `--slow` | SMA periods (sma_crossover / ctm). |
-| `--size <0..1>` | Position size as fraction of equity (e.g. 0.15 = 15%). ORB default 15% if not set. |
-| `--ctm-kalman`, `--ctm-kalman-long`, `--ctm-kalman-short` | Enable Kalman trend filter for CTM. |
-| `--orb-session-hour`, `--orb-session-minute` | Session start in UTC (e.g. 14:30 for 9:30 ET). |
-
-## Input: OHLC format
-
-CSV with columns (order can vary; header is required):
-
-- `timestamp` or `date` (ISO or YYYY-MM-DD)
-- `open`, `high`, `low`, `close` (numeric)
-- `volume` (optional)
-
-Example:
+Any CSV file with a header row works. Columns can be in any order, and `volume` and `symbol` are optional. Times without a UTC offset are read as UTC.
 
 ```csv
 timestamp,open,high,low,close,volume
-2024-01-02,100.0,101.5,99.0,100.5,1000000
-2024-01-03,100.5,102.0,100.0,101.0,1200000
+2024-01-02T14:30Z,100.0,101.5,99.0,100.5,1000000
 ```
 
-## Reports
+[Databento](https://databento.com) `ohlcv` CSV files load without changes. When a file has several symbols, each one runs in its own account and the results are compared in a table. Use `--symbol` to pick one:
 
-After the backtest, the engine produces:
+```bash
+./build/backtester --data glbx-mdp3.ohlcv-1m.csv --symbol NQU5 --multiplier 20 --strategy orb --bar 15m
+```
 
-- **Console**: Summary (total return %, max drawdown %, number of trades, win rate).
-- **Files** (in `reports/`): Trade log (CSV), equity curve (CSV), text report, and **session.json** (bars + trades for the chart viewer).
+`--multiplier` is the value of one point: 20 for NQ futures, 1 for shares. `--databento-dir` reads a folder where each file name is one row of data.
 
-### Chart viewer (price action + entries/exits)
+A run writes `report.txt`, `trades.csv`, `equity_curve.csv` and `session.json` to `reports/`.
 
-Single-symbol runs write **session.json** (OHLC bars and trade list). To view and scroll through price action with algorithm entries and exits:
+## Tests
 
-1. **Run a single-symbol backtest** (from `build/` after building). Example with Databento (always use `--databento-dir`, `--symbol`, `--bar`):
-   ```bash
-   .\backtester.exe --databento-dir "..\Databento\glbx-mdp3-20250804-20260203.ohlcv-1m.csv" --symbol NQU5 --strategy one_point_oh --bar 15m --fast 20 --slow 20 --size 0.15
-   ```
-   Other strategies (ORB, CTM):
-   ```bash
-   .\backtester.exe --databento-dir "..\Databento\glbx-mdp3-20250804-20260203.ohlcv-1m.csv" --symbol NQU5 --strategy orb --bar 15m
-   ```
-   CSV (no Databento):
-   ```bash
-   .\backtester.exe --data "..\data\sample_ohlc.csv" --strategy orb
-   ```
+```bash
+ctest --test-dir build --build-config Release --output-on-failure
+```
 
-2. **Open the viewer** in your browser: double-click **viewer/viewer.html** (or open it from File Explorer: project folder → `viewer` → `viewer.html`).
+This runs the unit tests, then each strategy on the sample data. [CI](https://github.com/W-McPhail/cpp_backtest/actions) builds on Linux, macOS and Windows, and runs the tests under AddressSanitizer and UndefinedBehaviorSanitizer.
 
-3. **Load the session**: click **"Load session.json"** and choose **build/reports/session.json** (if you ran from `build/`) or **reports/session.json** (if you ran from project root).
+## Speed
 
-4. **Use the chart**: drag to scroll through time, mouse wheel to zoom. Green ↑ = long entry, red ↓ = short entry, gray circles = exits (with P&L in the label).
+`./build/benchmark` runs each strategy over a million random 1-minute bars held in memory. On an Apple M3 Pro:
 
-## Adding your own strategy
+| Strategy | Million bars per second |
+|---|---|
+| `sma_crossover` | 90 |
+| `ctm` | 64 |
+| `one_point_oh` | 61 |
+| `orb` | 47 |
 
-1. Create a new file under `strategies/` (e.g. `my_strategy.cpp`).
-2. Implement `IStrategy`: constructor/destructor and `onBar(const Bar& bar, IContext& ctx)`.
-3. In `onBar`, use `ctx.placeOrder(...)` to go long/short or close.
-4. Register your strategy in `main.cpp` (or via a factory) and pass its name on the command line.
+Reading a million bars from a CSV file takes about 0.3 seconds, so loading takes much longer than the run itself.
 
-See `strategies/example_sma_strategy.cpp` for a minimal example.
+## Limitations
+
+- Market orders only. Stops and targets are checked against each bar, but the exit fills at the next bar's open, so a loss can be larger than planned.
+- One instrument at a time. Running several symbols means separate accounts, not a portfolio, and they all share one `--multiplier`.
+- No margin model. An order is never refused for lack of funds, and the run only stops when equity reaches zero.
+- Slippage is a fixed fraction of the price, whatever the volume.
+- No parameter search or out-of-sample testing.
+
+## Layout
+
+```
+include/ src/      the engine: loading, simulation, run loop, metrics, reports
+strategies/        the four strategies
+tests/             unit tests, using doctest from third_party/
+bench/             speed benchmark
+viewer/            browser chart viewer
+data/ tools/       sample data and the script that generates it
+```
