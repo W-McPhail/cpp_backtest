@@ -113,7 +113,7 @@ timestamp,open,high,low,close,volume
 [Databento](https://databento.com) `ohlcv` CSV files load without changes. When a file has several symbols, each one runs in its own account and the results are compared in a table. Use `--symbol` to pick one:
 
 ```bash
-./build/backtester --data glbx-mdp3.ohlcv-1m.csv --symbol NQU5 --multiplier 20 --strategy orb --bar 15m
+./build/backtester --data nq-1m.csv --symbol NQU5 --multiplier 20 --strategy orb --bar 15m
 ```
 
 `--multiplier` is the value of one point: 20 for NQ futures, 1 for shares. `--databento-dir` reads a folder where each file name is one row of data.
