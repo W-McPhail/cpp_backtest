@@ -21,8 +21,9 @@ jobs:
             os: ubuntu-24.04
             cxx: clang++
             options: -DBACKTEST_WERROR=ON -DBACKTEST_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug
+          # Intel, because GitHub ran out of Apple silicon runners in December 2026.
           - name: macOS, Apple Clang
-            os: macos-latest
+            os: macos-26-intel
             cxx: clang++
           - name: Windows, MSVC
             os: windows-latest
